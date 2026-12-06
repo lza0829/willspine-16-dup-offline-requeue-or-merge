@@ -43,6 +43,7 @@ class PolicyIn(BaseModel):
     自动投递: str | None = None
     重连作废: str | None = None
     冻结: str | None = None
+    复离增减听法: str | None = None
 
 
 class HalfStartIn(BaseModel):
@@ -96,9 +97,20 @@ def offline(body: OfflineIn):
     return S.mark_offline(body.会话ID, body.异常)
 
 
+@router.post("/离线槌/再异常")
+def offline_again(body: OfflineIn):
+    """对已离线会话再打一次异常离线；笔数只由规钉页「复离增减听法」裁决。"""
+    return S.mark_offline(body.会话ID, True)
+
+
 @router.get("/投递廊")
 def deliveries(端ID: int | None = None):
-    return {"列表": S.list_deliveries(端ID)}
+    return S.list_deliveries(端ID)
+
+
+@router.get("/投递廊/计数")
+def deliveries_count(端ID: int = 1):
+    return S.delivery_counts(端ID)
 
 
 @router.post("/投递廊/冲")
@@ -133,6 +145,7 @@ def policy_set(body: PolicyIn):
         auto_fire=body.自动投递,
         void_on_reconnect=body.重连作废,
         freeze=body.冻结,
+        repeat_mode=body.复离增减听法,
     )
 
 

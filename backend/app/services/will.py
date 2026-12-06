@@ -2,6 +2,36 @@ from __future__ import annotations
 from app.db import db
 from app.services.common import now, row, rows
 
+REPEAT_ADD = "再入一笔"
+REPEAT_MERGE = "合并不增笔"
+REPEAT_MODES = (REPEAT_ADD, REPEAT_MERGE)
+
+
+def normalize_repeat_mode(value) -> str:
+    """复离增减听法只认这两档，其余一律按「再入一笔」。"""
+    if value is None:
+        return REPEAT_ADD
+    text = str(value).strip()
+    if text in (REPEAT_MERGE, "合并", "不增", "不增笔", "不变"):
+        return REPEAT_MERGE
+    return REPEAT_ADD
+
+
+def _counts(conn, device_id: int) -> tuple[int, int, int]:
+    pending = conn.execute(
+        "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state='待投'",
+        (device_id,),
+    ).fetchone()["c"]
+    inflight = conn.execute(
+        "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state IN ('待投','半投')",
+        (device_id,),
+    ).fetchone()["c"]
+    total = conn.execute(
+        "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=?",
+        (device_id,),
+    ).fetchone()["c"]
+    return pending, inflight, total
+
 
 def overview(device_id: int = 1) -> dict:
     with db() as conn:
@@ -19,18 +49,29 @@ def overview(device_id: int = 1) -> dict:
             "SELECT COUNT(*) AS c FROM wills WHERE device_id=? AND state='已附着'",
             (device_id,),
         ).fetchone()["c"]
+        pending, inflight, total = _counts(conn, device_id)
         return {
             "端": d,
             "规钉": pol,
             "在线会话": online,
             "待投条数": pending,
+            "在途条数": inflight,
+            "投递总条数": total,
             "附着遗言": wills,
         }
 
 
 def list_devices() -> list[dict]:
     with db() as conn:
-        return rows(conn.execute("SELECT * FROM devices ORDER BY id").fetchall())
+        out = []
+        for d in conn.execute("SELECT * FROM devices ORDER BY id").fetchall():
+            item = dict(d)
+            pending, inflight, total = _counts(conn, d["id"])
+            item["待投条数"] = pending
+            item["在途条数"] = inflight
+            item["投递总条数"] = total
+            out.append(item)
+        return out
 
 
 def list_sessions(device_id: int | None = None) -> list[dict]:
@@ -105,9 +146,14 @@ def mark_offline(session_id: int, abnormal: bool = True) -> dict:
         sess = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
         if not sess:
             return {"结果": "无会话", "说明": f"会话{session_id}不存在"}
-        if sess["state"] != "在线":
-            return {"结果": "已离线", "会话": sess}
         reason = "异常断开" if abnormal else "主动卸线"
+
+        if sess["state"] != "在线":
+            if not abnormal:
+                return {"结果": "已离线", "会话": sess, "原因": reason}
+            # 第二次及以后的异常离线：按「复离增减听法」走再入/合并，不再空转。
+            return _repeat_offline(conn, sess, pol, reason)
+
         conn.execute(
             "UPDATE sessions SET state=?, closed_at=? WHERE id=?",
             ("离线", now(), session_id),
@@ -150,16 +196,144 @@ def mark_offline(session_id: int, abnormal: bool = True) -> dict:
         return {"结果": "已离线", "会话": sess2, "投递": delivery, "原因": reason}
 
 
-def list_deliveries(device_id: int | None = None) -> list[dict]:
+def _repeat_offline(conn, sess: dict, pol: dict, reason: str) -> dict:
+    """同一会话再次打异常离线。只由规钉页的「复离增减听法」决定笔数。
+
+    - 再入一笔：新插一笔待投，原待投行保持不动；在途条数加一。
+    - 合并不增笔：不新增行，把合并痕迹记到原待投行（merge_hits、原因尾部）。
+    自动投递关、TTL、重连作废、冻结都不能替代这枚听法；冻结已在入口拦下。
+    """
+    session_id = sess["id"]
+    device_id = sess["device_id"]
+    mode = normalize_repeat_mode(pol.get("repeat_mode"))
+    before_pending, _, _ = _counts(conn, device_id)
+
+    will = row(
+        conn.execute("SELECT * FROM wills WHERE id=?", (sess["attached_will_id"],)).fetchone()
+    ) if sess.get("attached_will_id") else {}
+    if not will:
+        will = row(
+            conn.execute(
+                "SELECT * FROM wills WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        )
+    topic = will.get("topic") if will else ""
+    payload = will.get("payload") if will else ""
+    will_id = will.get("id")
+
+    # 原待投：同会话最早的一笔待投（第一次异常种族下的那笔）。
+    first_pending = row(
+        conn.execute(
+            "SELECT * FROM deliveries WHERE session_id=? AND state='待投' ORDER BY id LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    )
+
+    created = None
+    if mode == REPEAT_MERGE:
+        if first_pending:
+            hits = int(first_pending.get("merge_hits") or 0) + 1
+            merge_reason = (first_pending.get("reason") or reason)
+            if "复离合并" not in merge_reason:
+                merge_reason = f"{merge_reason};复离合并×{hits}"
+            else:
+                base = merge_reason.split(";复离合并")[0]
+                merge_reason = f"{base};复离合并×{hits}"
+            conn.execute(
+                "UPDATE deliveries SET merge_hits=?, reason=? WHERE id=?",
+                (hits, merge_reason, first_pending["id"]),
+            )
+            trace = f"合并至投递{first_pending['id']}·第{hits}次"
+        else:
+            # 没有可合并的待投：仍要保证听法落地，就不增笔地留痕于事件。
+            trace = "无可合并待投·不增笔"
+    else:
+        cur = conn.execute(
+            "INSERT INTO deliveries(will_id, session_id, device_id, topic, payload, state, reason, merge_hits, at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                will_id if will_id is not None else 0,
+                session_id,
+                device_id,
+                topic,
+                payload,
+                "待投",
+                f"{reason};复离再入",
+                0,
+                now(),
+            ),
+        )
+        created = row(conn.execute("SELECT * FROM deliveries WHERE id=?", (cur.lastrowid,)).fetchone())
+        trace = f"新增投递{created['id']}"
+
+    after_pending, after_inflight, after_total = _counts(conn, device_id)
+
+    conn.execute(
+        "INSERT INTO events(device_id, kind, detail, at) VALUES (?,?,?,?)",
+        (device_id, "重复异常离线", f"会话{session_id}:{reason};听法={mode};{trace}", now()),
+    )
+    sess2 = row(conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone())
+    return {
+        "结果": "已离线",
+        "会话": sess2,
+        "原因": reason,
+        "复离听法": mode,
+        "第二次": True,
+        "投递": created,
+        "合并源": row(
+            conn.execute(
+                "SELECT * FROM deliveries WHERE session_id=? AND state='待投' ORDER BY id LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        ),
+        "前待投条数": before_pending,
+        "后待投条数": after_pending,
+        "待在途条数": after_inflight,
+        "投递总条数": after_total,
+    }
+
+
+def list_deliveries(device_id: int | None = None) -> dict:
     with db() as conn:
         if device_id is None:
-            return rows(conn.execute("SELECT * FROM deliveries ORDER BY id DESC LIMIT 80").fetchall())
-        return rows(
-            conn.execute(
-                "SELECT * FROM deliveries WHERE device_id=? ORDER BY id DESC LIMIT 80",
+            items = rows(conn.execute("SELECT * FROM deliveries ORDER BY id DESC LIMIT 80").fetchall())
+            pending = conn.execute("SELECT COUNT(*) AS c FROM deliveries WHERE state='待投'").fetchone()["c"]
+            inflight = conn.execute(
+                "SELECT COUNT(*) AS c FROM deliveries WHERE state IN ('待投','半投')"
+            ).fetchone()["c"]
+        else:
+            items = rows(
+                conn.execute(
+                    "SELECT * FROM deliveries WHERE device_id=? ORDER BY id DESC LIMIT 80",
+                    (device_id,),
+                ).fetchall()
+            )
+            pending, inflight, _ = _counts(conn, device_id)
+        return {
+            "列表": items,
+            "待投条数": pending,
+            "在途条数": inflight,
+            "条数": len(items),
+        }
+
+
+def delivery_counts(device_id: int = 1) -> dict:
+    with db() as conn:
+        pending, inflight, total = _counts(conn, device_id)
+        ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM deliveries WHERE device_id=? AND state='待投' ORDER BY id",
                 (device_id,),
             ).fetchall()
-        )
+        ]
+        return {
+            "端ID": device_id,
+            "待投条数": pending,
+            "在途条数": inflight,
+            "投递总条数": total,
+            "待投行标识": ids,
+        }
 
 
 def flush_delivery(delivery_id: int) -> dict:
@@ -297,8 +471,10 @@ def get_policy() -> dict:
 
 
 def set_policy(**kwargs) -> dict:
-    allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze"}
+    allowed = {"ttl_sec", "auto_fire", "void_on_reconnect", "freeze", "repeat_mode"}
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    if "repeat_mode" in fields:
+        fields["repeat_mode"] = normalize_repeat_mode(fields["repeat_mode"])
     if not fields:
         return get_policy()
     sets = ", ".join(f"{k}=?" for k in fields)
@@ -419,6 +595,10 @@ def get_verify(device_id: int = 1) -> dict:
             "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state IN ('待投','半投')",
             (device_id,),
         ).fetchone()["c"]
+        waiting = conn.execute(
+            "SELECT COUNT(*) AS c FROM deliveries WHERE device_id=? AND state='待投'",
+            (device_id,),
+        ).fetchone()["c"]
         receipts = conn.execute(
             """
             SELECT COUNT(*) AS c FROM receipts r
@@ -428,7 +608,14 @@ def get_verify(device_id: int = 1) -> dict:
             (device_id,),
         ).fetchone()["c"]
         measured = f"在线{online}/在途{pending}/收条{receipts}"
-        return {"投影列表": proj, "实测": measured, "在线": online, "在途": pending, "收条数": receipts}
+        return {
+            "投影列表": proj,
+            "实测": measured,
+            "在线": online,
+            "在途": pending,
+            "待投": waiting,
+            "收条数": receipts,
+        }
 
 
 def set_verify(device_id: int, kind: str, projection: str) -> dict:

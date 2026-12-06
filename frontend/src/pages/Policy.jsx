@@ -8,6 +8,7 @@ export default function Policy() {
   const [auto, setAuto] = useState("是");
   const [voidR, setVoidR] = useState("否");
   const [freeze, setFreeze] = useState("否");
+  const [repeat, setRepeat] = useState("再入一笔");
   const [msg, setMsg] = useState("");
   const load = async () => {
     const p = await api.policy();
@@ -16,11 +17,12 @@ export default function Policy() {
     setAuto(p.auto_fire);
     setVoidR(p.void_on_reconnect);
     setFreeze(p.freeze);
+    setRepeat(p.repeat_mode || "再入一笔");
   };
   useEffect(() => { load().catch(console.error); }, []);
   const save = async () => {
     setMsg(formatResult(await api.setPolicy({
-      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze,
+      TTL秒: ttl, 自动投递: auto, 重连作废: voidR, 冻结: freeze, 复离增减听法: repeat,
     })));
     await load();
   };
@@ -45,6 +47,12 @@ export default function Policy() {
             <option value="否">否</option><option value="是">是</option>
           </select>
         </label>
+        <label>复离增减听法
+          <select value={repeat} onChange={(e) => setRepeat(e.target.value)}>
+            <option value="再入一笔">再入一笔（加一）</option>
+            <option value="合并不增笔">合并不增笔（不变）</option>
+          </select>
+        </label>
         <button onClick={save}>保存</button>
         <button className="secondary" onClick={load}>刷新</button>
       </div>
@@ -54,6 +62,7 @@ export default function Policy() {
           <div className="cell"><div className="n">{pol.auto_fire}</div><div className="l">自动投递</div></div>
           <div className="cell"><div className="n">{pol.void_on_reconnect}</div><div className="l">重连作废</div></div>
           <div className="cell"><div className="n">{pol.freeze}</div><div className="l">冻结</div></div>
+          <div className="cell"><div className="n" style={{ fontSize: 16 }}>{pol.repeat_mode || "再入一笔"}</div><div className="l">复离增减听法</div></div>
         </div>
       )}
       {msg && <div className="msg">{msg}</div>}

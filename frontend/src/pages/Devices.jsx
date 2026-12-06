@@ -14,11 +14,12 @@ export default function Devices() {
       </div>
       <div className="panel">
         <table>
-          <thead><tr><th>ID</th><th>名称</th><th>站点</th><th>启用</th></tr></thead>
+          <thead><tr><th>ID</th><th>名称</th><th>站点</th><th>启用</th><th>待投</th><th>在途</th><th>投递总数</th></tr></thead>
           <tbody>
             {list.map((d) => (
               <tr key={d.id}>
                 <td>{d.id}</td><td>{d.name}</td><td>{d.site}</td><td>{d.active}</td>
+                <td>{d.待投条数}</td><td>{d.在途条数}</td><td>{d.投递总条数}</td>
               </tr>
             ))}
           </tbody>

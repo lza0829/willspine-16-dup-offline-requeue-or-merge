@@ -35,6 +35,19 @@ export function formatResult(data) {
     skip.add("待投处置");
   }
 
+  if (data.复离听法 != null) lines.push(`复离听法：${data.复离听法}（第二次异常离线）`);
+  if (data.前待投条数 != null && data.后待投条数 != null) {
+    lines.push(`待投条数：${data.前待投条数} → ${data.后待投条数} · 在途 ${data.待在途条数}`);
+    skip.add("前待投条数");
+    skip.add("后待投条数");
+    skip.add("待在途条数");
+  }
+  if (data.合并源 && data.合并源.id != null) {
+    const m = data.合并源;
+    lines.push(`合并源：投递${m.id} · ${m.state} · 合并${m.merge_hits || 0}次`);
+    skip.add("合并源");
+  }
+
   if (data.会话 && typeof data.会话 === "object") {
     const s = data.会话;
     lines.push(`会话：${s.id} · ${s.state} · 客户端 ${s.client_id}`);

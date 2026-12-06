@@ -64,6 +64,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           state TEXT NOT NULL DEFAULT '待投',
           reason TEXT NOT NULL DEFAULT '',
+          merge_hits INTEGER NOT NULL DEFAULT 0,
           at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS receipts (
@@ -78,7 +79,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           ttl_sec INTEGER NOT NULL,
           auto_fire TEXT NOT NULL DEFAULT '是',
           void_on_reconnect TEXT NOT NULL DEFAULT '否',
-          freeze TEXT NOT NULL DEFAULT '否'
+          freeze TEXT NOT NULL DEFAULT '否',
+          repeat_mode TEXT NOT NULL DEFAULT '再入一笔'
         );
         CREATE TABLE IF NOT EXISTS inflight (
           id INTEGER PRIMARY KEY,
@@ -105,3 +107,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(policy)").fetchall()}
+    if "repeat_mode" not in cols:
+        conn.execute("ALTER TABLE policy ADD COLUMN repeat_mode TEXT NOT NULL DEFAULT '再入一笔'")
+    dcols = {r["name"] for r in conn.execute("PRAGMA table_info(deliveries)").fetchall()}
+    if "merge_hits" not in dcols:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN merge_hits INTEGER NOT NULL DEFAULT 0")
